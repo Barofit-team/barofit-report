@@ -26,10 +26,20 @@ public class GeneratedReportService {
   private final JdbcTemplate jdbc;
   private final ObjectMapper json;
   private final OpenAiReportClient llm;
+  private final AiTelemetry telemetry;
 
   public GeneratedReportService(
       ReportSourceClient sources, ReportService reports, JdbcTemplate jdbc, ObjectMapper json) {
-    this(sources, reports, jdbc, json, null);
+    this(sources, reports, jdbc, json, null, null);
+  }
+
+  public GeneratedReportService(
+      ReportSourceClient sources,
+      ReportService reports,
+      JdbcTemplate jdbc,
+      ObjectMapper json,
+      OpenAiReportClient llm) {
+    this(sources, reports, jdbc, json, llm, null);
   }
 
   @Autowired
@@ -38,12 +48,14 @@ public class GeneratedReportService {
       ReportService reports,
       JdbcTemplate jdbc,
       ObjectMapper json,
-      OpenAiReportClient llm) {
+      OpenAiReportClient llm,
+      AiTelemetry telemetry) {
     this.sources = sources;
     this.reports = reports;
     this.jdbc = jdbc;
     this.json = json;
     this.llm = llm;
+    this.telemetry = telemetry;
   }
 
   public record Item(
@@ -309,11 +321,13 @@ public class GeneratedReportService {
           "LLM_V1",
           template.estimatedKcal());
     } catch (IOException | JacksonException ex) {
+      if (telemetry != null) telemetry.fallback("openai");
       log.warn(
           "Falling back to TEMPLATE_V1 for session {}: {}", template.sessionId(), ex.getMessage());
       return template;
     } catch (InterruptedException ex) {
       Thread.currentThread().interrupt();
+      if (telemetry != null) telemetry.fallback("openai");
       log.warn("LLM report generation interrupted for session {}", template.sessionId());
       return template;
     }
