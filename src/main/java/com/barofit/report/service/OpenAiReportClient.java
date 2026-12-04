@@ -1,15 +1,18 @@
 package com.barofit.report.service;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -32,6 +35,7 @@ public class OpenAiReportClient {
   private final String key;
   private final String model;
   private final URI endpoint;
+  private final AiTelemetry telemetry;
 
   public record LlmExerciseFeedback(
       String routineExerciseId,
@@ -42,15 +46,22 @@ public class OpenAiReportClient {
 
   public record LlmReportResult(String overallFeedback, List<LlmExerciseFeedback> exercises) {}
 
+  public OpenAiReportClient(ObjectMapper json, String key, String model, String baseUrl) {
+    this(json, key, model, baseUrl, new AiTelemetry(new SimpleMeterRegistry(), "", -1, -1, -1));
+  }
+
+  @Autowired
   public OpenAiReportClient(
       ObjectMapper json,
       @Value("${barofit.openai.api-key:}") String key,
       @Value("${barofit.openai.model:gpt-6-luna}") String model,
-      @Value("${barofit.openai.base-url:https://api.openai.com}") String baseUrl) {
+      @Value("${barofit.openai.base-url:https://api.openai.com}") String baseUrl,
+      AiTelemetry telemetry) {
     this.json = json;
     this.key = key == null ? "" : key;
     this.model = model;
     this.endpoint = URI.create(baseUrl + "/v1/responses");
+    this.telemetry = telemetry;
   }
 
   public boolean configured() {
@@ -120,24 +131,42 @@ public class OpenAiReportClient {
             .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
             .build();
 
-    HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-    if (response.statusCode() != 200) {
-      throw new IOException("OpenAI returned HTTP " + response.statusCode());
-    }
-
-    JsonNode result = json.readTree(response.body());
-    if (!"completed".equals(result.path("status").asText())) {
-      throw new IOException("OpenAI response was not completed");
-    }
-
-    for (JsonNode item : result.path("output")) {
-      if (!"message".equals(item.path("type").asText())) continue;
-      for (JsonNode content : item.path("content")) {
-        if (!"output_text".equals(content.path("type").asText())) continue;
-        return parseResult(json.readTree(content.path("text").asText()));
+    long started = System.nanoTime();
+    String outcome = "network_error";
+    try {
+      HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() != 200) {
+        outcome = response.statusCode() == 429 ? "rate_limited" : "http_error";
+        throw new IOException("OpenAI returned HTTP " + response.statusCode());
       }
+
+      outcome = "invalid_response";
+      JsonNode result = json.readTree(response.body());
+      telemetry.usage(model, result.path("usage"));
+      if (!"completed".equals(result.path("status").asText())) {
+        throw new IOException("OpenAI response was not completed");
+      }
+
+      for (JsonNode item : result.path("output")) {
+        if (!"message".equals(item.path("type").asText())) continue;
+        for (JsonNode content : item.path("content")) {
+          if (!"output_text".equals(content.path("type").asText())) continue;
+          LlmReportResult parsed = parseResult(json.readTree(content.path("text").asText()));
+          outcome = "success";
+          return parsed;
+        }
+      }
+      throw new IOException("OpenAI response did not contain report text");
+    } catch (HttpTimeoutException ex) {
+      outcome = "timeout";
+      throw ex;
+    } catch (InterruptedException ex) {
+      outcome = "interrupted";
+      Thread.currentThread().interrupt();
+      throw ex;
+    } finally {
+      telemetry.request("openai", model, outcome, started);
     }
-    throw new IOException("OpenAI response did not contain report text");
   }
 
   static final int MAX_SENTENCE_LENGTH = 200;
