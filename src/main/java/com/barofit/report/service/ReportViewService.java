@@ -1,6 +1,7 @@
 package com.barofit.report.service;
 
 import com.barofit.report.repository.ReportRepository.ScoreItem;
+import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
 import org.springframework.http.HttpStatus;
@@ -402,7 +403,7 @@ public class ReportViewService {
     return history.stream().limit(limit).toList();
   }
 
-  public RecentScoreTrend recentScores(UUID userId, int limit, String auth) {
+  public RecentScoreTrend recentScores(UUID userId, int limit, LocalDate asOfDate, String auth) {
     if (limit < 1 || limit > 30) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid recent score limit");
     }
@@ -422,6 +423,11 @@ public class ReportViewService {
         weeklyWorkoutCount++;
       }
     }
+    // asOfDate가 있으면 그 날짜(KST) 끝까지의 리포트 중 과거 방향 최신 N개만 본다. 그렇지 않으면
+    // 지금 시점 기준 최신 N개(방금 완료한 운동 직후 등). 둘 다 과거 리포트가 그 이후에 생성된
+    // 리포트를 끌어오지 않도록 created_at 상한을 둔다.
+    Instant cutoffExclusive =
+        asOfDate != null ? asOfDate.plusDays(1).atStartOfDay(SEOUL).toInstant() : clock.instant();
     List<ScoreHistory> scores =
         jdbc.query(
             """
@@ -429,7 +435,7 @@ public class ReportViewService {
                    (report_json->>'routineScore')::double precision AS score,
                    created_at
             FROM generated_workout_reports
-            WHERE user_id=? AND report_json->>'routineScore' IS NOT NULL
+            WHERE user_id=? AND report_json->>'routineScore' IS NOT NULL AND created_at < ?
             ORDER BY created_at DESC, session_id
             LIMIT ?
             """,
@@ -439,6 +445,7 @@ public class ReportViewService {
                     rs.getDouble("score"),
                     rs.getTimestamp("created_at").toInstant()),
             userId,
+            Timestamp.from(cutoffExclusive),
             limit);
     return new RecentScoreTrend(weeklyWorkoutCount, scores);
   }
