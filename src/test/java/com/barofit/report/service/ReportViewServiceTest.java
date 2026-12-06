@@ -4,8 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
@@ -149,6 +152,7 @@ class ReportViewServiceTest {
             org.mockito.ArgumentMatchers
                 .<org.springframework.jdbc.core.RowMapper<ReportViewService.ScoreHistory>>any(),
             eq(user),
+            eq(Timestamp.from(Instant.parse("2026-10-15T03:00:00Z"))),
             eq(5)))
         .thenReturn(
             List.of(
@@ -156,9 +160,35 @@ class ReportViewServiceTest {
                 new ReportViewService.ScoreHistory(
                     s1, 75.0, Instant.parse("2026-10-12T10:00:00Z"))));
 
-    var trend = service.recentScores(user, 5, "Bearer test");
+    var trend = service.recentScores(user, 5, null, "Bearer test");
     assertThat(trend.weeklyWorkoutCount()).isEqualTo(2);
     assertThat(trend.recentScores()).hasSize(2);
     assertThat(trend.recentScores().getFirst().score()).isEqualTo(82.0);
+  }
+
+  @Test
+  void recentScoresWithAsOfDateOnlyQueriesUpToEndOfThatSeoulDate() throws Exception {
+    // asOfDate가 주어지면 "지금"이 아니라 그 날짜(KST) 끝까지만 조회해, 과거 리포트를 열었을 때
+    // 그 이후에 생성된(미래) 리포트가 비교 그래프에 끼어들지 않아야 한다.
+    UUID user = UUID.randomUUID(), s1 = UUID.randomUUID();
+    var weekSessions = json.readTree("[]");
+    when(sources.workout(contains("/history?"), eq("Bearer test"))).thenReturn(weekSessions);
+    Instant expectedCutoff =
+        LocalDate.of(2026, 10, 11).plusDays(1).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+    when(jdbc.query(
+            anyString(),
+            org.mockito.ArgumentMatchers
+                .<org.springframework.jdbc.core.RowMapper<ReportViewService.ScoreHistory>>any(),
+            eq(user),
+            eq(Timestamp.from(expectedCutoff)),
+            eq(5)))
+        .thenReturn(
+            List.of(
+                new ReportViewService.ScoreHistory(
+                    s1, 70.0, Instant.parse("2026-10-10T10:00:00Z"))));
+
+    var trend = service.recentScores(user, 5, LocalDate.of(2026, 10, 11), "Bearer test");
+    assertThat(trend.recentScores()).hasSize(1);
+    assertThat(trend.recentScores().getFirst().score()).isEqualTo(70.0);
   }
 }
