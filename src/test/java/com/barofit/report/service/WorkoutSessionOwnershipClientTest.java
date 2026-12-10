@@ -69,4 +69,38 @@ class WorkoutSessionOwnershipClientTest {
       server.stop(0);
     }
   }
+
+  @Test
+  void returnsSnapshotWithOneAuthenticatedRequestAndRejectsWrongSession() throws Exception {
+    UUID id = UUID.randomUUID();
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/api/v1/workout-sessions",
+        exchange -> {
+          calls.incrementAndGet();
+          byte[] body =
+              ("{\"id\":\"" + id + "\",\"routineSnapshot\":{\"exercises\":[]}}")
+                  .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    server.start();
+    try {
+      var client =
+          new WorkoutSessionOwnershipClient(
+              HttpClient.newHttpClient(),
+              URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+      assertEquals(id.toString(), client.ownedSession(id, "Bearer test").path("id").asText());
+      assertEquals(1, calls.get());
+      var error =
+          assertThrows(
+              ResponseStatusException.class,
+              () -> client.ownedSession(UUID.randomUUID(), "Bearer test"));
+      assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatusCode());
+    } finally {
+      server.stop(0);
+    }
+  }
 }

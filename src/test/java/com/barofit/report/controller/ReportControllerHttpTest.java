@@ -256,4 +256,61 @@ class ReportControllerHttpTest {
                     """))
         .andExpect(status().isConflict());
   }
+
+  @Test
+  void boundSetUsesOneOwnedSnapshotAndStillValidatesPlannedExercise() throws Exception {
+    UUID user = UUID.randomUUID(),
+        session = UUID.randomUUID(),
+        set = UUID.randomUUID(),
+        planned = UUID.randomUUID();
+    var snapshot =
+        new ObjectMapper()
+            .readTree(
+                "{\"id\":\""
+                    + session
+                    + "\",\"routineSnapshot\":{\"exercises\":[{\"exerciseId\":\"push-up\",\"sets\":[{\"id\":\""
+                    + planned
+                    + "\"}]}]}}");
+    when(ownership.ownedSession(session, "Bearer owner-token")).thenReturn(snapshot);
+    mvc.perform(
+            post("/api/v1/reports/sessions/" + session + "/sets/" + set)
+                .principal(() -> user.toString())
+                .header("Authorization", "Bearer owner-token")
+                .header("X-Routine-Set-Id", planned.toString())
+                .contentType("application/json")
+                .content("{\"exercise\":\"pushup\"}"))
+        .andExpect(status().isCreated());
+    verify(ownership, times(1)).ownedSession(session, "Bearer owner-token");
+    verifyNoMoreInteractions(ownership);
+    verify(service).saveSet(eq(user), eq(session), eq(set), any(), isNull(), eq(planned));
+    mvc.perform(
+            post("/api/v1/reports/sessions/" + session + "/sets/" + UUID.randomUUID())
+                .principal(() -> user.toString())
+                .header("Authorization", "Bearer owner-token")
+                .header("X-Routine-Set-Id", planned.toString())
+                .contentType("application/json")
+                .content("{\"exercise\":\"squat\"}"))
+        .andExpect(status().isBadRequest());
+    verifyNoMoreInteractions(service);
+  }
+
+  @Test
+  void boundSetDoesNotWriteWhenOwnedSnapshotIsUnavailableOrUnowned() throws Exception {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), planned = UUID.randomUUID();
+    for (HttpStatus error :
+        List.of(HttpStatus.NOT_FOUND, HttpStatus.SERVICE_UNAVAILABLE, HttpStatus.UNAUTHORIZED)) {
+      doThrow(new ResponseStatusException(error))
+          .when(ownership)
+          .ownedSession(session, "Bearer owner-token");
+      mvc.perform(
+              post("/api/v1/reports/sessions/" + session + "/sets/" + UUID.randomUUID())
+                  .principal(() -> user.toString())
+                  .header("Authorization", "Bearer owner-token")
+                  .header("X-Routine-Set-Id", planned.toString())
+                  .contentType("application/json")
+                  .content("{\"exercise\":\"pushup\"}"))
+          .andExpect(status().is(error.value()));
+    }
+    verifyNoInteractions(service);
+  }
 }

@@ -87,18 +87,17 @@ public class ReportController {
     } catch (JacksonException ex) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid report JSON", ex);
     }
-    ownership.requireOwned(sessionId, request.getHeader("Authorization"));
-    if (routineSetHeader == null || routineSetHeader.isBlank())
+    if (routineSetHeader == null || routineSetHeader.isBlank()) {
+      ownership.requireOwned(sessionId, request.getHeader("Authorization"));
       return service.saveSet(userId, sessionId, setId, payload, performedAt);
+    }
     UUID routineSetId;
     try {
       routineSetId = UUID.fromString(routineSetHeader);
     } catch (IllegalArgumentException ex) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid routine set ID");
     }
-    JsonNode session =
-        sources.workout(
-            "/api/v1/workout-sessions/" + sessionId, request.getHeader("Authorization"));
+    JsonNode session = ownership.ownedSession(sessionId, request.getHeader("Authorization"));
     boolean matches = false;
     for (JsonNode exercise : session.path("routineSnapshot").path("exercises")) {
       for (JsonNode set : exercise.path("sets")) {

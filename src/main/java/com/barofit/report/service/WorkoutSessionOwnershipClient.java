@@ -15,6 +15,10 @@ import org.springframework.web.server.ResponseStatusException;
 /** Workout 서비스가 소유한 세션을 호출자의 JWT로 확인한다. */
 @Component
 public class WorkoutSessionOwnershipClient {
+  private static final org.slf4j.Logger log =
+      org.slf4j.LoggerFactory.getLogger(WorkoutSessionOwnershipClient.class);
+  private final tools.jackson.databind.ObjectMapper mapper =
+      new tools.jackson.databind.ObjectMapper();
   private final HttpClient http;
   private final URI baseUri;
 
@@ -31,6 +35,25 @@ public class WorkoutSessionOwnershipClient {
   }
 
   public void requireOwned(UUID sessionId, String authorization) {
+    fetchOwned(sessionId, authorization);
+  }
+
+  public tools.jackson.databind.JsonNode ownedSession(UUID sessionId, String authorization) {
+    String body = fetchOwned(sessionId, authorization);
+    try {
+      var session = mapper.readTree(body);
+      if (session == null
+          || !session.isObject()
+          || !sessionId.toString().equals(session.path("id").asText()))
+        throw new IllegalArgumentException("Invalid workout session response");
+      return session;
+    } catch (RuntimeException ex) {
+      throw new ResponseStatusException(
+          HttpStatus.SERVICE_UNAVAILABLE, "Invalid workout session response", ex);
+    }
+  }
+
+  private String fetchOwned(UUID sessionId, String authorization) {
     if (authorization == null
         || !authorization.startsWith("Bearer ")
         || authorization.substring(7).isBlank()) {
@@ -43,9 +66,15 @@ public class WorkoutSessionOwnershipClient {
             .timeout(Duration.ofSeconds(3))
             .GET()
             .build();
+    long started = System.nanoTime();
     try {
-      int status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
-      if (status == 200) return;
+      var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+      int status = response.statusCode();
+      if (status == 200) return response.body();
+      log.warn(
+          "Workout ownership lookup returned status={} elapsedMs={}",
+          status,
+          (System.nanoTime() - started) / 1_000_000);
       if (status == 401 || status == 403) {
         throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Workout authentication failed");
       }
@@ -61,6 +90,10 @@ public class WorkoutSessionOwnershipClient {
       throw new ResponseStatusException(
           HttpStatus.SERVICE_UNAVAILABLE, "Workout ownership lookup interrupted", ex);
     } catch (Exception ex) {
+      log.warn(
+          "Workout ownership lookup failed exception={} elapsedMs={}",
+          ex.getClass().getSimpleName(),
+          (System.nanoTime() - started) / 1_000_000);
       throw new ResponseStatusException(
           HttpStatus.SERVICE_UNAVAILABLE, "Workout ownership lookup failed", ex);
     }
