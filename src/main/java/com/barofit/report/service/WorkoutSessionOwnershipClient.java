@@ -32,6 +32,7 @@ public class WorkoutSessionOwnershipClient {
         }
       };
   private final java.time.Clock clock;
+  private final java.util.function.LongSupplier nanoTime;
   private final HttpClient http;
   private final URI baseUri;
 
@@ -47,9 +48,18 @@ public class WorkoutSessionOwnershipClient {
   }
 
   WorkoutSessionOwnershipClient(HttpClient http, URI baseUri, java.time.Clock clock) {
+    this(http, baseUri, clock, System::nanoTime);
+  }
+
+  WorkoutSessionOwnershipClient(
+      HttpClient http,
+      URI baseUri,
+      java.time.Clock clock,
+      java.util.function.LongSupplier nanoTime) {
     this.http = http;
     this.baseUri = baseUri;
     this.clock = clock;
+    this.nanoTime = nanoTime;
   }
 
   public void requireOwned(UUID sessionId, String authorization) {
@@ -108,6 +118,32 @@ public class WorkoutSessionOwnershipClient {
     return immutable;
   }
 
+  private HttpResponse<String> sendWithinBudget(URI uri, String authorization)
+      throws java.io.IOException, InterruptedException {
+    long deadline = nanoTime.getAsLong() + Duration.ofSeconds(3).toNanos();
+    for (int attempt = 0; attempt < 2; attempt++) {
+      long remaining = deadline - nanoTime.getAsLong();
+      if (remaining <= 0)
+        throw new java.net.http.HttpTimeoutException("Workout lookup budget exhausted");
+      var request =
+          HttpRequest.newBuilder(uri)
+              .header("Authorization", authorization)
+              .timeout(Duration.ofNanos(Math.min(remaining, Duration.ofMillis(2500).toNanos())))
+              .GET()
+              .build();
+      try {
+        return http.send(request, HttpResponse.BodyHandlers.ofString());
+      } catch (java.io.IOException ex) {
+        if (attempt == 1 || nanoTime.getAsLong() >= deadline) throw ex;
+        log.warn(
+            "Workout ownership safe GET retry exception={} remainingMs={}",
+            ex.getClass().getSimpleName(),
+            (deadline - nanoTime.getAsLong()) / 1_000_000);
+      }
+    }
+    throw new java.net.http.HttpTimeoutException("Workout lookup budget exhausted");
+  }
+
   private String fetchOwned(UUID sessionId, String authorization) {
     if (authorization == null
         || !authorization.startsWith("Bearer ")
@@ -115,15 +151,9 @@ public class WorkoutSessionOwnershipClient {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
     }
     URI uri = baseUri.resolve("/api/v1/workout-sessions/" + sessionId);
-    HttpRequest request =
-        HttpRequest.newBuilder(uri)
-            .header("Authorization", authorization)
-            .timeout(Duration.ofSeconds(3))
-            .GET()
-            .build();
     long started = System.nanoTime();
     try {
-      var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+      var response = sendWithinBudget(uri, authorization);
       int status = response.statusCode();
       if (status == 200) return response.body();
       log.warn(

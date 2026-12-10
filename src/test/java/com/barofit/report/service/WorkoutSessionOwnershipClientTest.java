@@ -179,4 +179,78 @@ class WorkoutSessionOwnershipClientTest {
       server.stop(0);
     }
   }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void retriesOnlySafeGetOnceInsideTheOriginalThreeSecondBudget() throws Exception {
+    var http = org.mockito.Mockito.mock(HttpClient.class);
+    var response = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+    UUID id = UUID.randomUUID();
+    var nanos = new java.util.concurrent.atomic.AtomicLong();
+    org.mockito.Mockito.when(response.statusCode()).thenReturn(200);
+    org.mockito.Mockito.when(response.body()).thenReturn("{\"id\":\"" + id + "\"}");
+    org.mockito.Mockito.when(
+            http.send(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class)))
+        .thenAnswer(invocation -> {
+          nanos.set(2_500_000_000L);
+          throw new java.net.http.HttpTimeoutException("transient");
+        })
+        .thenReturn(response);
+    var client =
+        new WorkoutSessionOwnershipClient(
+            http, URI.create("http://local"), java.time.Clock.systemUTC(), nanos::get);
+    assertEquals(id.toString(), client.ownedSession(id, "Bearer owner").path("id").asText());
+    var requests = org.mockito.ArgumentCaptor.forClass(java.net.http.HttpRequest.class);
+    org.mockito.Mockito.verify(http, org.mockito.Mockito.times(2))
+        .send(
+            requests.capture(),
+            org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+    assertEquals(
+        java.time.Duration.ofMillis(2500), requests.getAllValues().get(0).timeout().orElseThrow());
+    assertEquals(
+        java.time.Duration.ofMillis(500), requests.getAllValues().get(1).timeout().orElseThrow());
+    assertTrue(requests.getAllValues().stream().allMatch(r -> r.method().equals("GET")));
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void permanentStatusIsNotRetriedAndRepeatedIoErrorsAreBounded() throws Exception {
+    var http = org.mockito.Mockito.mock(HttpClient.class);
+    var response = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+    org.mockito.Mockito.when(response.statusCode()).thenReturn(404);
+    org.mockito.Mockito.when(
+            http.send(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class)))
+        .thenReturn(response);
+    var client = new WorkoutSessionOwnershipClient(http, URI.create("http://local"));
+    assertEquals(
+        HttpStatus.NOT_FOUND,
+        assertThrows(
+                ResponseStatusException.class,
+                () -> client.requireOwned(UUID.randomUUID(), "Bearer owner"))
+            .getStatusCode());
+    org.mockito.Mockito.verify(http, org.mockito.Mockito.times(1))
+        .send(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+    org.mockito.Mockito.reset(http);
+    org.mockito.Mockito.when(
+            http.send(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class)))
+        .thenThrow(new java.io.IOException("network"));
+    assertEquals(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        assertThrows(
+                ResponseStatusException.class,
+                () -> client.requireOwned(UUID.randomUUID(), "Bearer owner"))
+            .getStatusCode());
+    org.mockito.Mockito.verify(http, org.mockito.Mockito.times(2))
+        .send(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+  }
 }
