@@ -271,7 +271,8 @@ class ReportControllerHttpTest {
                     + "\",\"routineSnapshot\":{\"exercises\":[{\"exerciseId\":\"push-up\",\"sets\":[{\"id\":\""
                     + planned
                     + "\"}]}]}}");
-    when(ownership.ownedSession(session, "Bearer owner-token")).thenReturn(snapshot);
+    when(ownership.ownedPlannedSets(user, session, "Bearer owner-token"))
+        .thenReturn(Map.of(planned, "push-up"));
     mvc.perform(
             post("/api/v1/reports/sessions/" + session + "/sets/" + set)
                 .principal(() -> user.toString())
@@ -280,7 +281,7 @@ class ReportControllerHttpTest {
                 .contentType("application/json")
                 .content("{\"exercise\":\"pushup\"}"))
         .andExpect(status().isCreated());
-    verify(ownership, times(1)).ownedSession(session, "Bearer owner-token");
+    verify(ownership, times(1)).ownedPlannedSets(user, session, "Bearer owner-token");
     verifyNoMoreInteractions(ownership);
     verify(service).saveSet(eq(user), eq(session), eq(set), any(), isNull(), eq(planned));
     mvc.perform(
@@ -301,7 +302,7 @@ class ReportControllerHttpTest {
         List.of(HttpStatus.NOT_FOUND, HttpStatus.SERVICE_UNAVAILABLE, HttpStatus.UNAUTHORIZED)) {
       doThrow(new ResponseStatusException(error))
           .when(ownership)
-          .ownedSession(session, "Bearer owner-token");
+          .ownedPlannedSets(user, session, "Bearer owner-token");
       mvc.perform(
               post("/api/v1/reports/sessions/" + session + "/sets/" + UUID.randomUUID())
                   .principal(() -> user.toString())

@@ -19,6 +19,19 @@ public class WorkoutSessionOwnershipClient {
       org.slf4j.LoggerFactory.getLogger(WorkoutSessionOwnershipClient.class);
   private final tools.jackson.databind.ObjectMapper mapper =
       new tools.jackson.databind.ObjectMapper();
+
+  private record Key(UUID userId, UUID sessionId) {}
+
+  private record Context(java.util.Map<UUID, String> exercises, long expiresAt) {}
+
+  private final java.util.LinkedHashMap<Key, Context> contexts =
+      new java.util.LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<Key, Context> eldest) {
+          return size() > 2048;
+        }
+      };
+  private final java.time.Clock clock;
   private final HttpClient http;
   private final URI baseUri;
 
@@ -30,8 +43,13 @@ public class WorkoutSessionOwnershipClient {
   }
 
   WorkoutSessionOwnershipClient(HttpClient http, URI baseUri) {
+    this(http, baseUri, java.time.Clock.systemUTC());
+  }
+
+  WorkoutSessionOwnershipClient(HttpClient http, URI baseUri, java.time.Clock clock) {
     this.http = http;
     this.baseUri = baseUri;
+    this.clock = clock;
   }
 
   public void requireOwned(UUID sessionId, String authorization) {
@@ -51,6 +69,43 @@ public class WorkoutSessionOwnershipClient {
       throw new ResponseStatusException(
           HttpStatus.SERVICE_UNAVAILABLE, "Invalid workout session response", ex);
     }
+  }
+
+  /**
+   * Short-lived, user-scoped cache of immutable owner/snapshot validation only. The controller
+   * supplies the authenticated principal, never a client-provided user ID. Workout forbids
+   * owner/snapshot changes. Mutable status and results are never cached.
+   */
+  public java.util.Map<UUID, String> ownedPlannedSets(
+      UUID userId, UUID sessionId, String authorization) {
+    if (userId == null
+        || authorization == null
+        || !authorization.startsWith("Bearer ")
+        || authorization.substring(7).isBlank())
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
+    Key key = new Key(userId, sessionId);
+    long now = clock.millis();
+    synchronized (contexts) {
+      Context found = contexts.get(key);
+      if (found != null && now < found.expiresAt()) return found.exercises();
+      contexts.remove(key);
+    }
+    var session = ownedSession(sessionId, authorization);
+    var planned = new java.util.HashMap<UUID, String>();
+    try {
+      for (var exercise : session.path("routineSnapshot").path("exercises"))
+        for (var set : exercise.path("sets"))
+          planned.put(
+              UUID.fromString(set.path("id").asText()), exercise.path("exerciseId").asText());
+    } catch (IllegalArgumentException ex) {
+      throw new ResponseStatusException(
+          HttpStatus.SERVICE_UNAVAILABLE, "Invalid workout plan response", ex);
+    }
+    var immutable = java.util.Map.copyOf(planned);
+    synchronized (contexts) {
+      contexts.put(key, new Context(immutable, clock.millis() + 30_000));
+    }
+    return immutable;
   }
 
   private String fetchOwned(UUID sessionId, String authorization) {

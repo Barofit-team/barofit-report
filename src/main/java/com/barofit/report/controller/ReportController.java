@@ -97,16 +97,12 @@ public class ReportController {
     } catch (IllegalArgumentException ex) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid routine set ID");
     }
-    JsonNode session = ownership.ownedSession(sessionId, request.getHeader("Authorization"));
-    boolean matches = false;
-    for (JsonNode exercise : session.path("routineSnapshot").path("exercises")) {
-      for (JsonNode set : exercise.path("sets")) {
-        if (routineSetId.toString().equals(set.path("id").asText())
-            && normalize(exercise.path("exerciseId").asText())
-                .equals(normalize(payload.path("exercise").asText()))) matches = true;
-      }
-    }
-    if (!matches)
+    String plannedExercise =
+        ownership
+            .ownedPlannedSets(userId, sessionId, request.getHeader("Authorization"))
+            .get(routineSetId);
+    if (plannedExercise == null
+        || !normalize(plannedExercise).equals(normalize(payload.path("exercise").asText())))
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Routine set or exercise does not match workout");
     return service.saveSet(userId, sessionId, setId, payload, performedAt, routineSetId);

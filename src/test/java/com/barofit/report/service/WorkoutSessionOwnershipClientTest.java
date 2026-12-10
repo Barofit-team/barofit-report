@@ -103,4 +103,80 @@ class WorkoutSessionOwnershipClientTest {
       server.stop(0);
     }
   }
+
+  @Test
+  void plannedContextCacheIsUserScopedExpiresAndNeverCachesFailures() throws Exception {
+    UUID session = UUID.randomUUID(), set = UUID.randomUUID(), owner = UUID.randomUUID();
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    var millis = new java.util.concurrent.atomic.AtomicLong(0);
+    var clock =
+        new java.time.Clock() {
+          public java.time.ZoneId getZone() {
+            return java.time.ZoneOffset.UTC;
+          }
+
+          public java.time.Clock withZone(java.time.ZoneId zone) {
+            return this;
+          }
+
+          public java.time.Instant instant() {
+            return java.time.Instant.ofEpochMilli(millis.get());
+          }
+        };
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/api/v1/workout-sessions",
+        exchange -> {
+          calls.incrementAndGet();
+          if (!"Bearer owner".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+            return;
+          }
+          byte[] body =
+              ("{\"id\":\""
+                      + session
+                      + "\",\"routineSnapshot\":{\"exercises\":[{\"exerciseId\":\"push-up\",\"sets\":[{\"id\":\""
+                      + set
+                      + "\"}]}]}}")
+                  .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    server.start();
+    try {
+      var client =
+          new WorkoutSessionOwnershipClient(
+              HttpClient.newHttpClient(),
+              URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+              clock);
+      var plan = client.ownedPlannedSets(owner, session, "Bearer owner");
+      assertEquals("push-up", plan.get(set));
+      assertThrows(UnsupportedOperationException.class, () -> plan.put(UUID.randomUUID(), "squat"));
+      client.ownedPlannedSets(owner, session, "Bearer owner");
+      assertEquals(1, calls.get());
+      UUID stranger = UUID.randomUUID();
+      for (int i = 0; i < 2; i++)
+        assertEquals(
+            HttpStatus.NOT_FOUND,
+            assertThrows(
+                    ResponseStatusException.class,
+                    () -> client.ownedPlannedSets(stranger, session, "Bearer stranger"))
+                .getStatusCode());
+      assertEquals(3, calls.get());
+      assertEquals(
+          HttpStatus.UNAUTHORIZED,
+          assertThrows(
+                  ResponseStatusException.class,
+                  () -> client.ownedPlannedSets(owner, session, null))
+              .getStatusCode());
+      assertEquals(3, calls.get());
+      millis.set(30_001);
+      client.ownedPlannedSets(owner, session, "Bearer owner");
+      assertEquals(4, calls.get());
+    } finally {
+      server.stop(0);
+    }
+  }
 }
