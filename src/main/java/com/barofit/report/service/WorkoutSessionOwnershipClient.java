@@ -67,7 +67,10 @@ public class WorkoutSessionOwnershipClient {
   }
 
   public tools.jackson.databind.JsonNode ownedSession(UUID sessionId, String authorization) {
-    String body = fetchOwned(sessionId, authorization);
+    return parseOwned(sessionId, fetchOwned(sessionId, authorization));
+  }
+
+  private tools.jackson.databind.JsonNode parseOwned(UUID sessionId, String body) {
     try {
       var session = mapper.readTree(body);
       if (session == null
@@ -100,7 +103,7 @@ public class WorkoutSessionOwnershipClient {
       if (found != null && now < found.expiresAt()) return found.exercises();
       contexts.remove(key);
     }
-    var session = ownedSession(sessionId, authorization);
+    var session = parseOwned(sessionId, fetchOwned(sessionId, authorization, true));
     var planned = new java.util.HashMap<UUID, String>();
     try {
       for (var exercise : session.path("routineSnapshot").path("exercises"))
@@ -118,10 +121,12 @@ public class WorkoutSessionOwnershipClient {
     return immutable;
   }
 
-  private HttpResponse<String> sendWithinBudget(URI uri, String authorization)
+  private HttpResponse<String> sendWithinBudget(URI uri, String authorization, URI fallback)
       throws java.io.IOException, InterruptedException {
     long deadline = nanoTime.getAsLong() + Duration.ofSeconds(3).toNanos();
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int ioFailures = 0;
+    boolean fallbackUsed = false;
+    while (true) {
       long remaining = deadline - nanoTime.getAsLong();
       if (remaining <= 0)
         throw new java.net.http.HttpTimeoutException("Workout lookup budget exhausted");
@@ -132,28 +137,43 @@ public class WorkoutSessionOwnershipClient {
               .GET()
               .build();
       try {
-        return http.send(request, HttpResponse.BodyHandlers.ofString());
+        var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        // Rolling deployment compatibility: an older Workout has no plan-context route.
+        // Both routes enforce the same owner check; fallback shares the original total budget.
+        if (response.statusCode() == 404 && fallback != null && !fallbackUsed) {
+          uri = fallback;
+          fallbackUsed = true;
+          continue;
+        }
+        return response;
       } catch (java.io.IOException ex) {
-        if (attempt == 1 || nanoTime.getAsLong() >= deadline) throw ex;
+        if (ioFailures++ >= 1 || nanoTime.getAsLong() >= deadline) throw ex;
         log.warn(
             "Workout ownership safe GET retry exception={} remainingMs={}",
             ex.getClass().getSimpleName(),
             (deadline - nanoTime.getAsLong()) / 1_000_000);
       }
     }
-    throw new java.net.http.HttpTimeoutException("Workout lookup budget exhausted");
   }
 
   private String fetchOwned(UUID sessionId, String authorization) {
+    return fetchOwned(sessionId, authorization, false);
+  }
+
+  private String fetchOwned(UUID sessionId, String authorization, boolean planOnly) {
     if (authorization == null
         || !authorization.startsWith("Bearer ")
         || authorization.substring(7).isBlank()) {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
     }
-    URI uri = baseUri.resolve("/api/v1/workout-sessions/" + sessionId);
+    URI full = baseUri.resolve("/api/v1/workout-sessions/" + sessionId);
+    URI uri =
+        planOnly
+            ? baseUri.resolve("/api/v1/workout-sessions/" + sessionId + "/plan-context")
+            : full;
     long started = System.nanoTime();
     try {
-      var response = sendWithinBudget(uri, authorization);
+      var response = sendWithinBudget(uri, authorization, planOnly ? full : null);
       int status = response.statusCode();
       if (status == 200) return response.body();
       log.warn(

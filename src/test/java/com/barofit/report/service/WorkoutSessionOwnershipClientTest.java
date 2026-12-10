@@ -164,17 +164,17 @@ class WorkoutSessionOwnershipClientTest {
                     ResponseStatusException.class,
                     () -> client.ownedPlannedSets(stranger, session, "Bearer stranger"))
                 .getStatusCode());
-      assertEquals(3, calls.get());
+      assertEquals(5, calls.get());
       assertEquals(
           HttpStatus.UNAUTHORIZED,
           assertThrows(
                   ResponseStatusException.class,
                   () -> client.ownedPlannedSets(owner, session, null))
               .getStatusCode());
-      assertEquals(3, calls.get());
+      assertEquals(5, calls.get());
       millis.set(30_001);
       client.ownedPlannedSets(owner, session, "Bearer owner");
-      assertEquals(4, calls.get());
+      assertEquals(6, calls.get());
     } finally {
       server.stop(0);
     }
@@ -252,5 +252,71 @@ class WorkoutSessionOwnershipClientTest {
         .send(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void planContextUsesLightweightRouteAndRollingFallbackSharesTotalBudget() throws Exception {
+    var http = org.mockito.Mockito.mock(HttpClient.class);
+    var missing = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+    var found = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+    UUID owner = UUID.randomUUID(), id = UUID.randomUUID();
+    var nanos = new java.util.concurrent.atomic.AtomicLong();
+    org.mockito.Mockito.when(missing.statusCode()).thenReturn(404);
+    org.mockito.Mockito.when(found.statusCode()).thenReturn(200);
+    org.mockito.Mockito.when(found.body())
+        .thenReturn("{\"id\":\"" + id + "\",\"routineSnapshot\":{\"exercises\":[]}}");
+    org.mockito.Mockito.when(
+            http.send(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class)))
+        .thenAnswer(call -> {
+          nanos.addAndGet(java.time.Duration.ofSeconds(2).toNanos());
+          return missing;
+        })
+        .thenReturn(found);
+    var client =
+        new WorkoutSessionOwnershipClient(
+            http, URI.create("http://local"), java.time.Clock.systemUTC(), nanos::get);
+    assertTrue(client.ownedPlannedSets(owner, id, "Bearer owner").isEmpty());
+    client.ownedPlannedSets(owner, id, "Bearer owner");
+    var requests = org.mockito.ArgumentCaptor.forClass(java.net.http.HttpRequest.class);
+    org.mockito.Mockito.verify(http, org.mockito.Mockito.times(2))
+        .send(
+            requests.capture(),
+            org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+    assertEquals(
+        "/api/v1/workout-sessions/" + id + "/plan-context",
+        requests.getAllValues().get(0).uri().getPath());
+    assertEquals("/api/v1/workout-sessions/" + id, requests.getAllValues().get(1).uri().getPath());
+    assertEquals(
+        java.time.Duration.ofSeconds(1), requests.getAllValues().get(1).timeout().orElseThrow());
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void planContextNeverFallsBackOnAuthenticationOrServiceErrors() throws Exception {
+    for (int status : new int[] {401, 403, 503}) {
+      var http = org.mockito.Mockito.mock(HttpClient.class);
+      var response = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+      org.mockito.Mockito.when(response.statusCode()).thenReturn(status);
+      org.mockito.Mockito.when(
+              http.send(
+                  org.mockito.ArgumentMatchers.any(),
+                  org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class)))
+          .thenReturn(response);
+      var client = new WorkoutSessionOwnershipClient(http, URI.create("http://local"));
+      var error =
+          assertThrows(
+              ResponseStatusException.class,
+              () -> client.ownedPlannedSets(UUID.randomUUID(), UUID.randomUUID(), "Bearer owner"));
+      assertEquals(
+          status == 503 ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.UNAUTHORIZED,
+          error.getStatusCode());
+      org.mockito.Mockito.verify(http, org.mockito.Mockito.times(1))
+          .send(
+              org.mockito.ArgumentMatchers.any(),
+              org.mockito.ArgumentMatchers.any(java.net.http.HttpResponse.BodyHandler.class));
+    }
   }
 }
