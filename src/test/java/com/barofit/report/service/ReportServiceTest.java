@@ -23,7 +23,10 @@ class ReportServiceTest {
   void setUp() {
     repository = mock(ReportRepository.class);
     mapper = new ObjectMapper();
-    service = new ReportService(repository, mapper);
+    var manager = mock(org.springframework.transaction.PlatformTransactionManager.class);
+    when(manager.getTransaction(any()))
+        .thenReturn(new org.springframework.transaction.support.SimpleTransactionStatus());
+    service = new ReportService(repository, mapper, manager);
   }
 
   @Test
@@ -103,5 +106,23 @@ class ReportServiceTest {
     verify(repository)
         .findPeriodSummary(
             user, Instant.parse("2026-10-25T15:00:00Z"), Instant.parse("2026-10-26T15:00:00Z"));
+  }
+
+  @Test
+  void invalidPostureItemDoesNotAcquireDatabaseConnection() {
+    var manager = mock(org.springframework.transaction.PlatformTransactionManager.class);
+    var isolated = new ReportService(repository, mapper, manager);
+    var payload =
+        mapper.readTree(
+            """
+            {"schemaVersion":"2.0","type":"set.completed","exercise":"squat","engineVersion":"test",
+             "summary":{"schemaVersion":"2.0","exercise":"squat","engineVersion":"test","count":10,
+             "items":{"bad":{"aggregationBasis":"repetition","unit":"repetitions","compliant":9,
+             "warning":1,"unknown":0,"notApplicable":0,"evaluated":99,"compliancePct":90}}}}
+            """);
+    assertThrows(
+        ResponseStatusException.class,
+        () -> isolated.saveSet(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), payload));
+    verifyNoInteractions(repository, manager);
   }
 }

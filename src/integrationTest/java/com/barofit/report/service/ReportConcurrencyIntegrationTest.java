@@ -188,4 +188,23 @@ class ReportConcurrencyIntegrationTest extends com.barofit.report.ReportPostgres
       cleanup(setId);
     }
   }
+
+  @Test
+  void savesPostureItemsAcrossBoundedBatchAndKeepsRetryIdempotent() throws Exception {
+    UUID user = UUID.randomUUID(), session = UUID.randomUUID(), set = UUID.randomUUID();
+    var data = payload(true);
+    var items = (tools.jackson.databind.node.ObjectNode) data.path("summary").path("items");
+    var value = items.path("hip_alignment").deepCopy();
+    items.removeAll();
+    for (int i = 0; i < 101; i++) items.set("item_" + i, value.deepCopy());
+    try {
+      service.saveSet(user, session, set, data);
+      assertEquals(1, countSets(set));
+      assertEquals(101, countItems(set));
+      service.saveSet(user, session, set, data);
+      assertEquals(101, countItems(set));
+    } finally {
+      cleanup(set);
+    }
+  }
 }
