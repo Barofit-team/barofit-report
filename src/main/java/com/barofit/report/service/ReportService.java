@@ -18,10 +18,15 @@ public class ReportService {
 
   private final ReportRepository repository;
   private final ObjectMapper mapper;
+  private final org.springframework.transaction.support.TransactionTemplate transactions;
 
-  public ReportService(ReportRepository repository, ObjectMapper mapper) {
+  public ReportService(
+      ReportRepository repository,
+      ObjectMapper mapper,
+      org.springframework.transaction.PlatformTransactionManager manager) {
     this.repository = repository;
     this.mapper = mapper;
+    this.transactions = new org.springframework.transaction.support.TransactionTemplate(manager);
   }
 
   private ResponseStatusException bad(String message) {
@@ -66,18 +71,15 @@ public class ReportService {
     return value;
   }
 
-  @Transactional
   public Map<String, Object> saveSet(UUID userId, UUID sessionId, UUID setId, JsonNode payload) {
     return saveSet(userId, sessionId, setId, payload, null, null);
   }
 
-  @Transactional
   public Map<String, Object> saveSet(
       UUID userId, UUID sessionId, UUID setId, JsonNode payload, String performedAtHeader) {
     return saveSet(userId, sessionId, setId, payload, performedAtHeader, null);
   }
 
-  @Transactional
   public Map<String, Object> saveSet(
       UUID userId,
       UUID sessionId,
@@ -141,119 +143,127 @@ public class ReportService {
       throw bad("Payload too large");
     }
 
-    Map<String, Object> existing = repository.findSet(setId);
-    if (existing != null) {
-      if (!existing.get("userId").equals(userId) || !existing.get("sessionId").equals(sessionId)) {
-        throw new ResponseStatusException(HttpStatus.CONFLICT, "Set ID already used");
+    // Validate and encode before acquiring a JDBC connection. Invalid item data never opens a write
+    // transaction.
+    var preparedItems = new java.util.ArrayList<ReportRepository.PostureItem>();
+    for (String itemId : items.propertyNames()) {
+      JsonNode item = items.path(itemId);
+
+      String basis = requiredText(item, "aggregationBasis");
+      String unit = requiredText(item, "unit");
+
+      boolean validBasis =
+          ("repetition".equals(basis) && "repetitions".equals(unit))
+              || ("time".equals(basis) && "seconds".equals(unit));
+
+      if (!validBasis) {
+        throw bad("Invalid item aggregation");
       }
-      if (!java.util.Objects.equals(existing.get("performedAt"), performedAt)) {
-        throw new ResponseStatusException(
-            HttpStatus.CONFLICT, "Set ID reused with different performedAt");
+
+      double compliant = requiredNumber(item, "compliant");
+      double warning = requiredNumber(item, "warning");
+      double unknown = requiredNumber(item, "unknown");
+      double notApplicable = requiredNumber(item, "notApplicable");
+      double evaluated = requiredNumber(item, "evaluated");
+
+      if (Math.abs(evaluated - compliant - warning) > 0.000001) {
+        throw bad("Invalid evaluated total");
       }
-      try {
-        JsonNode oldPayload = mapper.readTree((String) existing.get("rawResult"));
-        if (!oldPayload.equals(payload)) {
-          throw new ResponseStatusException(
-              HttpStatus.CONFLICT, "Set ID reused with different payload");
+
+      Double percentage = optionalNumber(item, "compliancePct");
+
+      if (percentage != null && percentage > 100) {
+        throw bad("Invalid compliance percentage");
+      }
+
+      Double expected = evaluated == 0 ? null : 100.0 * compliant / evaluated;
+
+      if ((expected == null && percentage != null)
+          || (expected != null && (percentage == null || Math.abs(expected - percentage) > 0.1))) {
+        throw bad("Compliance percentage mismatch");
+      }
+
+      preparedItems.add(
+          new ReportRepository.PostureItem(
+              itemId,
+              basis,
+              unit,
+              compliant,
+              warning,
+              unknown,
+              notApplicable,
+              evaluated,
+              percentage));
+    }
+    final Instant savedPerformedAt = performedAt;
+    final String rawPayload = payload.toString();
+    return transactions.execute(transaction -> {
+      Map<String, Object> existing = repository.findSet(setId);
+      if (existing != null) {
+        if (!existing.get("userId").equals(userId)
+            || !existing.get("sessionId").equals(sessionId)) {
+          throw new ResponseStatusException(HttpStatus.CONFLICT, "Set ID already used");
         }
-      } catch (tools.jackson.core.JacksonException ex) {
-        throw new IllegalStateException("Stored JSON is invalid", ex);
-      }
-      UUID previous = (UUID) existing.get("routineSetId");
-      if (routineSetId != null && previous != null && !routineSetId.equals(previous))
-        throw new ResponseStatusException(
-            HttpStatus.CONFLICT, "Set ID reused with different routine set");
-      if (routineSetId != null && previous == null) {
+        if (!java.util.Objects.equals(existing.get("performedAt"), savedPerformedAt)) {
+          throw new ResponseStatusException(
+              HttpStatus.CONFLICT, "Set ID reused with different performedAt");
+        }
         try {
-          if (repository.bindSet(userId, sessionId, setId, routineSetId) != 1)
+          JsonNode oldPayload = mapper.readTree((String) existing.get("rawResult"));
+          if (!oldPayload.equals(payload)) {
             throw new ResponseStatusException(
-                HttpStatus.CONFLICT, "Set binding changed concurrently");
-        } catch (DuplicateKeyException ex) {
-          throw new ResponseStatusException(
-              HttpStatus.CONFLICT, "Routine set already has a result", ex);
+                HttpStatus.CONFLICT, "Set ID reused with different payload");
+          }
+        } catch (tools.jackson.core.JacksonException ex) {
+          throw new IllegalStateException("Stored JSON is invalid", ex);
         }
+        UUID previous = (UUID) existing.get("routineSetId");
+        if (routineSetId != null && previous != null && !routineSetId.equals(previous))
+          throw new ResponseStatusException(
+              HttpStatus.CONFLICT, "Set ID reused with different routine set");
+        if (routineSetId != null && previous == null) {
+          try {
+            if (repository.bindSet(userId, sessionId, setId, routineSetId) != 1)
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "Set binding changed concurrently");
+          } catch (DuplicateKeyException ex) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "Routine set already has a result", ex);
+          }
+        }
+        return Map.of(
+            "setId", setId,
+            "sessionId", sessionId,
+            "status", "already_saved");
       }
+
+      try {
+        repository.insertSet(
+            userId,
+            sessionId,
+            setId,
+            exercise,
+            engineVersion,
+            timestamp,
+            count,
+            hold,
+            observed,
+            gap,
+            savedPerformedAt,
+            rawPayload,
+            routineSetId);
+
+        repository.insertItems(setId, preparedItems);
+      } catch (DuplicateKeyException ex) {
+        throw new ResponseStatusException(
+            HttpStatus.CONFLICT, "Concurrent duplicate set submission", ex);
+      }
+
       return Map.of(
           "setId", setId,
           "sessionId", sessionId,
-          "status", "already_saved");
-    }
-
-    try {
-      repository.insertSet(
-          userId,
-          sessionId,
-          setId,
-          exercise,
-          engineVersion,
-          timestamp,
-          count,
-          hold,
-          observed,
-          gap,
-          performedAt,
-          payload.toString(),
-          routineSetId);
-
-      for (String itemId : items.propertyNames()) {
-        JsonNode item = items.path(itemId);
-
-        String basis = requiredText(item, "aggregationBasis");
-        String unit = requiredText(item, "unit");
-
-        boolean validBasis =
-            ("repetition".equals(basis) && "repetitions".equals(unit))
-                || ("time".equals(basis) && "seconds".equals(unit));
-
-        if (!validBasis) {
-          throw bad("Invalid item aggregation");
-        }
-
-        double compliant = requiredNumber(item, "compliant");
-        double warning = requiredNumber(item, "warning");
-        double unknown = requiredNumber(item, "unknown");
-        double notApplicable = requiredNumber(item, "notApplicable");
-        double evaluated = requiredNumber(item, "evaluated");
-
-        if (Math.abs(evaluated - compliant - warning) > 0.000001) {
-          throw bad("Invalid evaluated total");
-        }
-
-        Double percentage = optionalNumber(item, "compliancePct");
-
-        if (percentage != null && percentage > 100) {
-          throw bad("Invalid compliance percentage");
-        }
-
-        Double expected = evaluated == 0 ? null : 100.0 * compliant / evaluated;
-
-        if ((expected == null && percentage != null)
-            || (expected != null
-                && (percentage == null || Math.abs(expected - percentage) > 0.1))) {
-          throw bad("Compliance percentage mismatch");
-        }
-
-        repository.insertItem(
-            setId,
-            itemId,
-            basis,
-            unit,
-            compliant,
-            warning,
-            unknown,
-            notApplicable,
-            evaluated,
-            percentage);
-      }
-    } catch (DuplicateKeyException ex) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "Concurrent duplicate set submission", ex);
-    }
-
-    return Map.of(
-        "setId", setId,
-        "sessionId", sessionId,
-        "status", "saved");
+          "status", "saved");
+    });
   }
 
   @Transactional(readOnly = true)

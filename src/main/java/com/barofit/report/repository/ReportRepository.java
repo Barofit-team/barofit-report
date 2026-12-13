@@ -117,6 +117,44 @@ public class ReportRepository {
         sessionId);
   }
 
+  public record PostureItem(
+      String itemId,
+      String basis,
+      String unit,
+      double compliant,
+      double warning,
+      double unknown,
+      double notApplicable,
+      double evaluated,
+      Double compliancePct) {}
+
+  public void insertItems(UUID setId, List<PostureItem> items) {
+    // Bounded multi-row INSERT: avoid one database round trip per posture measurement.
+    for (int start = 0; start < items.size(); start += 100) {
+      var batch = items.subList(start, Math.min(start + 100, items.size()));
+      var args = new java.util.ArrayList<Object>();
+      for (var item : batch) {
+        java.util.Collections.addAll(
+            args,
+            setId,
+            item.itemId(),
+            item.basis(),
+            item.unit(),
+            item.compliant(),
+            item.warning(),
+            item.unknown(),
+            item.notApplicable(),
+            item.evaluated(),
+            item.compliancePct());
+      }
+      jdbc.update(
+          "INSERT INTO posture_item_results (set_id,item_id,aggregation_basis,unit,compliant,warning,unknown_count,not_applicable,evaluated,compliance_pct) VALUES "
+              + String.join(
+                  ",", java.util.Collections.nCopies(batch.size(), "(?,?,?,?,?,?,?,?,?,?)")),
+          args.toArray());
+    }
+  }
+
   public void insertItem(
       UUID setId,
       String itemId,
